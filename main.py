@@ -9,6 +9,12 @@ import csv
 import time
 from auth_data import bot_token, parse_token
 from keyboards import keyboard
+import asyncio
+import ssl
+import certifi
+import aiohttp
+
+ssl_context = ssl.create_default_context(cafile=certifi.where())
 
 vk_parse_token = parse_token
 
@@ -16,6 +22,8 @@ bot = Bot(token=bot_token)
 
 # Создаем загрузчик фотографий для сообщений
 photo_uploader = PhotoMessageUploader(bot.api)
+
+
 
 @bot.on.message(text="Начать")
 async def hi_handler(message: Message):
@@ -27,177 +35,199 @@ async def hi_handler(message: Message):
     user_id = message.from_id
     await message.answer(f"Ваш ID: {user_id}")
 
+# Глобальная блокировка (можно разместить перед функцией)
+processing_lock = asyncio.Lock()
 # Задача, которая будет выполняться каждые 2 минуты
 @bot.loop_wrapper.interval(minutes=1)
 async def send_periodic_message():
-    vk_groups_list = []
-    with open(f"vk_groups/vk_groups.csv", mode="r", newline="", encoding="utf-8") as file:
-        reader = csv.reader(file)
+    async with processing_lock:  # <-- Блокируем, пока не завершится текущий запуск
 
-        for row in reader:
-            # row — это список, например: ['Купить молоко']
-            # Проверяем, что строка не пустая, и берем первый элемент [0]
-            if row:
-                vk_groups_list.append(row[0])
-    print(vk_groups_list)
-    for id in vk_groups_list:
-        print(id)
-        count = 4
+        connector = aiohttp.TCPConnector(ssl=ssl_context)
+        async with aiohttp.ClientSession(connector=connector) as session:
+            try:
+                # Чтение списка групп
+                vk_groups_list = []
+                with open("vk_groups/vk_groups.csv", mode="r", newline="", encoding="utf-8") as file:
+                    reader = csv.reader(file)
+                    for row in reader:
+                        if row:
+                            vk_groups_list.append(row[0])
+                print(f"Список групп: {vk_groups_list}")
 
-        url = f"https://api.vk.com/method/wall.get?domain={id}&count={count}&access_token={vk_parse_token}&v=5.199"
-        req = requests.get(url)
-        src = req.json()
+                for group_id in vk_groups_list:
+                    try:
+                        print(f"Обработка группы: {group_id}")
+                        count = 4
 
-        # проверяем существует ли директория с именем группы
-        if os.path.exists(f"vk_groups/{id}"):
-            print(f"Директория с именем {id} уже существует!")
-        else:
-            os.mkdir(f"vk_groups/{id}")
-        # Сохраняем данные в json файл, чтобы видеть структуру
-        with open(f"vk_groups/{id}/{id}.json", "w", encoding="utf-8") as file:
-            json.dump(src, file, indent=4, ensure_ascii=False)
+                        # Запрос к API ВКонтакте (используем общую сессию)
+                        url = f"https://api.vk.com/method/wall.get?domain={group_id}&count={count}&access_token={vk_parse_token}&v=5.199"
+                        async with session.get(url) as resp:
+                            src = await resp.json()
 
-        # собираем ID новых постов в список
-        fresh_posts_id = []
-        posts = src["response"]["items"]
+                        # Проверяем, есть ли ошибка в ответе от ВК
+                        if "error" in src:
+                            print(f"Ошибка API для группы {group_id}: {src['error']['error_msg']}")
+                            continue
 
-        # собираем последние N постов из группы в список fresh_posts_id
-        for fresh_post_id in posts:
-            fresh_post_id = fresh_post_id["id"]
-            fresh_posts_id.append(fresh_post_id)
-        print(fresh_posts_id)
-        '''Проверка, если файла не существует, значит это первый
-            парсинг группы(отправляем все новые посты). Иначе начинаем
-            проверку и отправляем только новые посты.'''
+                        # Создаём директорию для группы
+                        os.makedirs(f"vk_groups/{group_id}", exist_ok=True)
 
-        if not os.path.exists(f"vk_groups/{id}/exists_posts_{id}.csv"):
-            print("Файла с ID постов не существует, создаем файл!")
+                        # Сохраняем данные в json файл
+                        with open(f"vk_groups/{group_id}/{group_id}.json", "w", encoding="utf-8") as file:
+                            json.dump(src, file, indent=4, ensure_ascii=False)
 
-            with open(f"vk_groups/{id}/exists_posts_{id}.csv", mode="w", newline="", encoding="utf-8") as file:
-                writer = csv.writer(file)
-                # Заголовки колонок (столбцов)
-                writer.writerow(["ID"])
+                        # Собираем ID постов
+                        posts = src["response"]["items"]
+                        fresh_posts_id = [post["id"] for post in posts]
+                        print(f"Свежие посты: {fresh_posts_id}")
 
-        vk_posts_list = []
+                        # Создаём CSV файл для хранения ID постов, если его нет
+                        csv_path = f"vk_groups/{group_id}/exists_posts_{group_id}.csv"
+                        if not os.path.exists(csv_path):
+                            with open(csv_path, mode="w", newline="", encoding="utf-8") as file:
+                                writer = csv.writer(file)
+                                writer.writerow(["ID"])
 
-        with open(f"vk_groups/{id}/exists_posts_{id}.csv", mode="r", newline="", encoding="utf-8") as file:
-            reader = csv.reader(file)
-            next(reader)  # Пропускаем строку-заголовок ("ID")
+                        # Читаем существующие ID постов
+                        existing_ids = set()
+                        with open(csv_path, mode="r", newline="", encoding="utf-8") as file:
+                            reader = csv.reader(file)
+                            next(reader, None)  # Пропускаем заголовок
+                            for row in reader:
+                                if row:
+                                    existing_ids.add(int(row[0]))
+                        print(f"Существующие ID: {existing_ids}")
 
-            for row in reader:
-                # row — это список, например: ['Купить молоко']
-                # Проверяем, что строка не пустая, и берем первый элемент [0]
-                if row:
-                    vk_posts_list.append(int(row[0]))
-        print(vk_posts_list)
-        # проверяем новые посты на наличие в уже паршенных постах, и если пост уже есть, то удаляем его из
-        # списка свежих постов
-        new_fresh_posts_id = fresh_posts_id.copy()
-        for i in fresh_posts_id:
-            # print(i)
-            if i in vk_posts_list:
-                print(f"такой пост уже есть, {i} удаляем из списка {fresh_posts_id}")
-                new_fresh_posts_id.remove(i)
-            else:
-                print(f"новый пост {i}, добавляем его в таблицу с постами")
-                with open(f"vk_groups/{id}/exists_posts_{id}.csv", mode="a", newline="", encoding="utf-8") as file:
-                    writer = csv.writer(file)
-                    # ВАЖНО: оборачиваем переменную в квадратные скобки [ ],
-                    # чтобы Python понял, что это одна ячейка, а не буквы слова
-                    writer.writerow([i])
+                        # Находим новые посты
+                        new_post_ids = [pid for pid in fresh_posts_id if pid not in existing_ids]
+                        print(f"Новые ID: {new_post_ids}")
 
-        print(f"Итоговый вид списка свежих постов:{new_fresh_posts_id}")
+                        if not new_post_ids:
+                            print(f"Новых постов в группе {group_id} нет")
+                            continue
 
-        new_posts = []
-        if len(new_fresh_posts_id) != 0:
-            for new_post in new_fresh_posts_id:
-                for post in posts:
-                    if new_post == post["id"]:
-                        new_posts.append(post)
-                        break
-            # print(f"список новых постов:{new_posts}")
-            # извлекам данные из постов
-            for post in new_posts:
-                post_text = post["text"]
-                post_id = post["id"]
-                post_date = post["date"]
-                # print(f"Отправляем пост с ID {post_id}")
-                post_date = float(post_date)
-                date_post = time.gmtime(post_date)
-                date_post = time.strftime("%B %d %Y", date_post)
-                text_post = post_text + '\n' + date_post
-                #try:
-                if "attachments" in post:
-                    post = post["attachments"]
-                    # Проверка на 1 или несколько фото/видео в посте
-                    if len(post) == 1:
-                        # Забираем фото
-                        if post[0]["type"] == "photo":
-                            # здесь хранится фото
-                            post_photo = post[0]["photo"]["orig_photo"]["url"]
-                            print(post_photo)
-                            print(text_post)
-                            async with aiohttp.ClientSession() as session:
-                                async with session.get(post_photo) as resp:
-                                    image_data = await resp.read()
-                            photo = await photo_uploader.upload(
-                                file_source=image_data,
-                                peer_id=620705707  # ID получателя
-                            )
-                            # Отправляем пост с одним фото
-                            await bot.api.messages.send(
-                                peer_id=620705707,
-                                message=text_post,
-                                attachment=photo,  # Вложение (фото)
-                                random_id=0  # Важно для избежания дублирования
-                            )
-                        # Забираем видео
-                        elif post[0]["type"] == "video":
-                            print("Видео пост")
-                            ## формируем данные для составления запроса на получения ссылки на видео
-                            # video_access_key = post[0]["video"]["access_key"]
-                            # video_post_id = post[0]["video"]["id"]
-                            # video_owner_id = post[0]["video"]["owner_id"]
-                            # video_get_url = f"https://api.vk.com/method/video.get?videos=-{video_owner_id}_{video_post_id}" \
-                            #                f"_{video_access_key}&access_token={vk_parse_token}&v=5.199"
-                            # req = requests.get(video_get_url)
-                            # res = req.json()
-                            # video_url = res["response"]["items"][0]["player"]
-                            # print(video_url)
-                        else:
-                            print("Либо линк, либо аудио, либо репост...")
-                    else:
-                        print("их больше одного")
-                        if post[0]["type"] == "photo":
-                            print("несколько фото")
-                            # Создание экземпляра MediaGroupBuilder
-                            attachments = []
-                            for post_item_photo in post:
-                                post_photo = post_item_photo["photo"]["orig_photo"]["url"]
-                                async with aiohttp.ClientSession() as session:
-                                    async with session.get(post_photo) as resp:
-                                        image_data = await resp.read()
-                                photo = await photo_uploader.upload(
-                                    file_source=image_data,
-                                    peer_id=620705707  # ID получателя
-                                )
-                                attachments.append(photo)
-                            attachments_str = ",".join(attachments)
-                            print(attachments_str)
-                            # Отправляем пост с несколькими фото
-                            await bot.api.messages.send(
-                                peer_id=620705707,
-                                message=text_post,
-                                attachment=attachments_str,  # Вложение (фото)
-                                random_id=0  # Важно для избежания дублирования
-                            )
-                        elif post[0]["type"] == "video":
-                            print("Видео пост")
-                        else:
-                            print("Либо линк, либо аудио, либо репост...")
-                #except Exception:
-                print(f"Что-то пошло не так с постом ID {post_id}!")
+                        # Если вложений нет – отправляем только текст
+                        await bot.api.messages.send(
+                            peer_id=620705707,
+                            message=f"Отправляем посты из https://vk.ru/{group_id}",
+                            random_id=0
+                        )
 
+                        # Загружаем полные объекты новых постов
+                        new_posts = [post for post in posts if post["id"] in new_post_ids]
+
+                        # Обрабатываем каждый новый пост
+                        successfully_sent_ids = []
+                        for post in new_posts:
+                            try:
+                                post_id = post["id"]
+                                post_text = post.get("text", "")
+                                post_date = post.get("date", time.time())
+                                date_post = time.gmtime(float(post_date))
+                                date_post = time.strftime("%B %d %Y", date_post)
+                                text_post = f"{post_text}\n{date_post}"
+
+                                attachments = []  # Список вложений
+
+                                # Обработка вложений
+                                if "attachments" in post:
+                                    for attach in post["attachments"]:
+                                        attach_type = attach["type"]
+
+                                        # ---------- ФОТО ----------
+                                        if attach_type == "photo":
+                                            photo_obj = attach["photo"]
+                                            photo_url = None
+
+                                            # Получаем URL фото
+                                            if "orig_photo" in photo_obj and "url" in photo_obj["orig_photo"]:
+                                                photo_url = photo_obj["orig_photo"]["url"]
+                                            elif "sizes" in photo_obj:
+                                                sizes = photo_obj["sizes"]
+                                                if sizes:
+                                                    largest = max(sizes,
+                                                                  key=lambda x: x.get("width", 0) * x.get("height", 0))
+                                                    photo_url = largest.get("url")
+
+                                            if photo_url is None:
+                                                print(f"Не удалось получить URL фото для поста {post_id}")
+                                                continue
+
+                                            # Скачиваем фото (используем общую сессию)
+                                            try:
+                                                async with session.get(photo_url) as img_resp:
+                                                    if img_resp.status != 200:
+                                                        print(
+                                                            f"Не удалось скачать фото {photo_url}, статус {img_resp.status}")
+                                                        continue
+                                                    image_data = await img_resp.read()
+
+                                                photo_attachment = await photo_uploader.upload(
+                                                    file_source=image_data,
+                                                    peer_id=620705707
+                                                )
+                                                if photo_attachment:
+                                                    attachments.append(photo_attachment)
+                                                else:
+                                                    print(f"photo_uploader вернул None для поста {post_id}")
+                                            except Exception as e:
+                                                print(f"Ошибка при загрузке фото: {e}")
+                                                continue
+
+                                        # ---------- ВИДЕО ----------
+                                        elif attach_type == "video":
+                                            video_obj = attach["video"]
+                                            owner_id = video_obj.get("owner_id")
+                                            video_id = video_obj.get("id")
+                                            access_key = video_obj.get("access_key", "")
+
+                                            if owner_id and video_id:
+                                                if access_key:
+                                                    video_str = f"video{owner_id}_{video_id}_{access_key}"
+                                                else:
+                                                    video_str = f"video{owner_id}_{video_id}"
+                                                attachments.append(video_str)
+                                            else:
+                                                print(f"Недостаточно данных для видео в посте {post_id}")
+
+                                # Отправляем сообщение
+                                if attachments:
+                                    attachments_str = ",".join(attachments)
+                                    await bot.api.messages.send(
+                                        peer_id=620705707,
+                                        message=text_post,
+                                        attachment=attachments_str,
+                                        random_id=0
+                                    )
+                                else:
+                                    # Если вложений нет – отправляем только текст
+                                    await bot.api.messages.send(
+                                        peer_id=620705707,
+                                        message=text_post,
+                                        random_id=0
+                                    )
+
+                                # Пост успешно отправлен
+                                successfully_sent_ids.append(post_id)
+                                print(f"Пост {post_id} успешно отправлен")
+
+                            except Exception as e:
+                                print(f"Ошибка при обработке поста {post['id']}: {e}")
+
+                        # Записываем успешно отправленные ID в CSV
+                        if successfully_sent_ids:
+                            with open(csv_path, mode="a", newline="", encoding="utf-8") as file:
+                                writer = csv.writer(file)
+                                for pid in successfully_sent_ids:
+                                    writer.writerow([pid])
+                            print(f"Записаны ID в CSV: {successfully_sent_ids}")
+
+                    except Exception as e:
+                        print(f"Ошибка при обработке группы {group_id}: {e}")
+                        continue
+
+            except Exception as e:
+                print(f"Критическая ошибка в фоновой задаче: {e}")
 # 1. Определяем группу состояний
 class ParsingState(BaseStateGroup):
   WAITING_FOR_LINK = "waiting_for_link"
